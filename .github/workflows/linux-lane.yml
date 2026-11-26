@@ -46,7 +46,7 @@ env:
   SHA: ${{ inputs.sha }}
   TREE: ${{ inputs.tree }}
   # How many shares the tests are split into, one `suite` job each: keep it equal to the matrix below.
-  SHARES: "4"
+  SHARES: "6"
 
 defaults:
   run:
@@ -54,13 +54,13 @@ defaults:
 
 jobs:
   suite:
-    name: tests, share ${{ matrix.share }} of 4
+    name: tests, share ${{ matrix.share }} of 6
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4]
+        share: [1, 2, 3, 4, 5, 6]
     container:
       image: python:3.14.10-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
     steps:
