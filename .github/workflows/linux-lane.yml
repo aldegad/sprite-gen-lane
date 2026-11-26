@@ -6,9 +6,10 @@
 #
 # The run is named after `ref` and `sha`, so runs started at the same time for different branches stay apart in the list.
 #
-# The commit has passed the lane when job `suite` (--rife-unmeasured, exit 3) and job `rife`
-# (--rife-only, exit 0) both end green in the same run, as scripts/linux_lane.sh defines it.
-# Two jobs, not one, because a job on a GitHub-hosted runner stops at 6 hours.
+# The commit has passed the lane when every `suite` job (one share of the tests each, `--shard K/N`) ended
+# green in the same run, as scripts/linux_lane.sh defines it. The shares run side by side so the run ends in
+# minutes; the runners have no GPU, and RIFE's tests are the GPU lane's (scripts/cuda_lane.py, docs/release.md).
+# With artifact=true the `package` job packages the commit once every share passed.
 
 name: sprite-gen linux lane
 run-name: "linux lane: ${{ inputs.ref || 'no ref' }} @ ${{ inputs.sha }}"
@@ -29,7 +30,7 @@ on:
         required: false
         type: string
       artifact:
-        description: "also package the commit (wheel, sdist, SHA256SUMS, SOURCE_SHA)"
+        description: "also package the commit (wheel, sdist, SHA256SUMS, SOURCE_SHA) once every share passed"
         required: false
         type: boolean
         default: false
@@ -44,7 +45,8 @@ env:
   # Inputs reach the shell only through the environment, never pasted into a script.
   SHA: ${{ inputs.sha }}
   TREE: ${{ inputs.tree }}
-  ARTIFACT: ${{ inputs.artifact }}
+  # How many shares the tests are split into, one `suite` job each: keep it equal to the matrix below.
+  SHARES: "4"
 
 defaults:
   run:
@@ -52,30 +54,32 @@ defaults:
 
 jobs:
   suite:
-    name: every gate but RIFE (--rife-unmeasured, exit 3)
+    name: tests, share ${{ matrix.share }} of 4
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
     container:
-      # Debian bookworm, whose mesa-vulkan-drivers (22.3.6) is the llvmpipe the lane's RIFE bounds were measured on.
       image: python:3.14.10-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
     steps:
       - &tools
         name: host tools
-        timeout-minutes: 20
+        timeout-minutes: 10
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ffmpeg git curl ca-certificates unzip libvulkan1 mesa-vulkan-drivers nodejs
+          apt-get install -y --no-install-recommends ffmpeg git curl ca-certificates nodejs
           curl -fsSL -o /tmp/libwebp.tar.gz https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0-linux-x86-64.tar.gz
           echo '1c5ffab71efecefa0e3c23516c3a3a1dccb45cc310ae1095c6f14ae268e38067  /tmp/libwebp.tar.gz' | sha256sum -c -
           tar -xzf /tmp/libwebp.tar.gz -C /opt
           ln -s /opt/libwebp-1.6.0-linux-x86-64/bin/* /usr/local/bin/
-          dpkg-query -W -f='${Package} ${Version}\n' mesa-vulkan-drivers libvulkan1 ffmpeg nodejs git
+          dpkg-query -W -f='${Package} ${Version}\n' ffmpeg nodejs git
           python3.14 --version
           nproc
           grep -m1 'model name' /proc/cpuinfo
           grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
           df -h /
-          ls /usr/share/vulkan/icd.d
       - &clone
         name: clone the commit (plain git, no checkout action, no token)
         run: |
@@ -92,25 +96,50 @@ jobs:
           git log -1 --format='%H %T %s'
       - name: lane
         working-directory: /lane/src
+        env:
+          SHARE: ${{ matrix.share }}
+          # Each test of a second or more, timed, at the end: the share's slow tests by name.
+          PYTEST_ADDOPTS: "--durations=0 --durations-min=1"
+          PYTHONUNBUFFERED: "1"
         run: |
-          unset SPRITE_GEN_RIFE SPRITE_GEN_RIFE_MODEL SPRITE_GEN_LANE_PYTHON
-          args=(--rife-unmeasured "split for the 6 h job limit: RIFE runs in this run's rife job at the same commit")
-          if [ "$ARTIFACT" = true ]; then mkdir -p /lane/artifacts; args+=(--artifact /lane/artifacts); fi
-          set +e; scripts/linux_lane.sh "${args[@]}" 2>&1 | tee /lane/lane.log; rc=${PIPESTATUS[0]}; set -e
+          unset SPRITE_GEN_RIFE SPRITE_GEN_RIFE_MODEL SPRITE_GEN_LANE_PYTHON SPRITE_GEN_LANE_WORKERS
+          set +e; scripts/linux_lane.sh --shard "$SHARE/$SHARES" 2>&1 | tee /lane/lane.log; rc=${PIPESTATUS[0]}; set -e
           echo "lane_exit $rc"
-          test "$rc" = 3
-          grep -F "linux_lane: every gate but RIFE passed at $SHA" /lane/lane.log
+          test "$rc" = 0
+          grep -F "linux_lane: every gate of share $SHARE/$SHARES passed at $SHA" /lane/lane.log
           test -z "$(git status --porcelain)"
       - name: keep the log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
         with:
-          name: suite-log
+          name: suite-log-${{ matrix.share }}
           path: /lane/lane.log
           retention-days: 14
           if-no-files-found: ignore
+
+  package:
+    name: package (wheel, sdist, SHA256SUMS, SOURCE_SHA)
+    needs: [suite]
+    if: inputs.artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container:
+      image: python:3.14.10-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
+    steps:
+      - name: host tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+      - *clone
+      - name: package
+        working-directory: /lane/src
+        run: |
+          unset SPRITE_GEN_LANE_PYTHON
+          mkdir -p /lane/artifacts
+          scripts/linux_lane.sh --package /lane/artifacts 2>&1 | tee /lane/package.log
+          grep -F "linux_lane: packaged $SHA" /lane/package.log
+          test -z "$(git status --porcelain)"
       - name: keep the four files (wheel, sdist, SHA256SUMS, SOURCE_SHA) and nothing else
-        if: inputs.artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
         with:
           name: package-${{ inputs.sha }}
@@ -118,40 +147,9 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  rife:
-    name: RIFE gates (--rife-only, exit 0)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    container:
-      image: python:3.14.10-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
-    steps:
-      - *tools
-      - *clone
-      - name: lane
-        working-directory: /lane/src
-        env:
-          # One line per test as it ends (with the lane's -q, -vv is pytest's -v), unbuffered, and each test's time at the end:
-          # a run cut at the job limit still says which tests ran, which failed, and when each ended.
-          PYTEST_ADDOPTS: "-vv --durations=0"
-          PYTHONUNBUFFERED: "1"
-        run: |
-          unset SPRITE_GEN_RIFE SPRITE_GEN_RIFE_MODEL SPRITE_GEN_LANE_PYTHON
-          set +e; scripts/linux_lane.sh --rife-only 2>&1 | tee /lane/lane.log; rc=${PIPESTATUS[0]}; set -e
-          echo "lane_exit $rc"
-          test "$rc" = 0
-          grep -F "linux_lane: the RIFE gates passed at $SHA" /lane/lane.log
-      - name: keep the log
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
-        with:
-          name: rife-log
-          path: /lane/lane.log
-          retention-days: 14
-          if-no-files-found: ignore
-
   verdict:
-    needs: [suite, rife]
+    needs: [suite]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: echo "linux lane passed at $SHA (suite exit 3 and rife exit 0 in this run)"
+      - run: echo "linux lane passed at $SHA (every one of the $SHARES shares in this run)"
